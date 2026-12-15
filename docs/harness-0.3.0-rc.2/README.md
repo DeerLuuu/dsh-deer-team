@@ -1,6 +1,6 @@
 # DeepSeek Harness 0.3.0-rc.2 migration record
 
-This record covers the **AgentTeams 0.7.6** adaptation to the released
+This record covers the **AgentTeams 0.8.0** adaptation to the released
 `@deepseek-ai/dsh@0.3.0-rc.2` line. The previous recommended target was
 `0.2.2-rc.4`.
 
@@ -100,6 +100,30 @@ plugin reload is interrupted by user authority and awaited via `whenIdle()`.
 Older hosts with the targeted drain still use it; `drainDescendants` is only a
 last-resort fallback when the host has no `interrupt` API.
 
+### Waking an idle member after its first task (cold restore)
+
+A live wake test (`wake-smoke`, one member `probe`) exposed a second 0.3
+regression. The member's first task completed normally, but every later
+`deers_team_send_message` returned `delivered via mailbox`; subsequent
+`deers_team_reassign_task` calls also left the task pending. The member
+stayed `idle/ready` and the message remained unread. The root cause was
+inside host cold restore: `SubagentRuntime.sendMessage` called our child
+setup hook, which compared the saved team route against
+`descriptor.agentProvider` / `descriptor.agentModel`. Harness 0.3 removed those
+descriptor fields — the resolved route now lives in the session's
+`model/selection` projection, exposed by `Agent.model.current()` — so the
+hook threw `saved model route for member "probe" does not match its subagent
+descriptor`. The host wrapped that error as
+`SubagentError: subagent "<id>" is unavailable (NOT_RESUMABLE)`, and the
+plugin's delivery path correctly classified it as mailbox-only.
+
+The member setup now checks `Agent.model.current()` when the descriptor has no
+legacy route fields, and keeps the old descriptor check for 0.2 hosts. A
+regression test covers a 0.3 descriptor without `agentProvider/agentModel`.
+After the fix the same `send_message` returned `delivered via wake` and the
+member replied `WAKE_OK`; the message was marked read. This is included in
+**0.8.0**.
+
 ## Verification commands and evidence
 
 Run from the plugin checkout:
@@ -118,7 +142,7 @@ node scripts/doctor.mjs
 
 Observed on 0.3.0-rc.2:
 
-- `plugin_manager install_bundle` of the 0.7.6 package: bundle enabled,
+- `plugin_manager install_bundle` of the 0.8.0 package: bundle enabled,
   application `applied`.
 - `include:deers-agent-team` is `active`.
 - The host tool registry exposes all 29 `deers_team_*` tools and
@@ -135,8 +159,14 @@ Observed on 0.3.0-rc.2:
 - `node scripts/verify.mjs`: **all checks passed**.
 - compatibility tests: **12 passed**.
 - capabilities: **18 passed**.
-- harness compatibility: **17 passed**.
+- harness compatibility: **18 passed** (including the 0.3 cold-wake route
+  descriptor regression).
 - `node scripts/web-routes-verify.mjs`: PASS.
+
+Live wake evidence on 0.8.0: the `wake-smoke` member completed its first task
+(`INITIAL_OK`); before the fix a follow-up message was stored as
+`delivered via mailbox` and the member never resumed. After the fix the same
+operation returned `delivered via wake`, and the member replied `WAKE_OK`.
 
 An end-to-end live smoke team on the first 0.3 build (`0.7.0`) spawned one
 member, had it claim a task, reply `OK`, and deliver the completed result.

@@ -455,16 +455,33 @@ export function installMemberSelectionRuntime(
       if (!admitted) return { kind: 'reject' }
       return next()
     })
+    const modernModel = (child as unknown as {
+      model?: {
+        current?: () => Readonly<ModelSelection> | undefined
+        select(selection: Readonly<ModelSelection>): void
+      }
+    }).model
     let selection = pending.get(key)
     if (selection === undefined) {
       const team = readTeamSync(stateRoot, teamId)
       if (team?.captainSessionId !== parentSessionId) return disposeAdmission
       const durableMember = team.members.find(member => member.name === memberName)
       selection = selectionFromMember(durableMember, team.defaultRoute)
-      if (selection !== undefined && (descriptor.agentProvider !== durableMember?.provider || descriptor.agentModel !== durableMember?.model)) {
-        throw new Error(
-          `deers-agent-team: saved model route for member "${memberName}" does not match its subagent descriptor`,
-        )
+      if (selection !== undefined && durableMember !== undefined) {
+        // 0.2 wrote agentProvider/agentModel into the subagent descriptor.
+        // 0.3 moved the resolved route to the session's model/selection (what
+        // Agent.model.current() reports). Checking the removed descriptor
+        // fields on 0.3 made every cold wake fail as "unavailable" before the
+        // member could process a queued message.
+        const legacyRoute = descriptor.agentProvider !== undefined || descriptor.agentModel !== undefined
+        const currentRoute = legacyRoute
+          ? { provider: descriptor.agentProvider, model: descriptor.agentModel }
+          : modernModel?.current?.()
+        if (currentRoute !== undefined && (currentRoute.provider !== durableMember.provider || currentRoute.model !== durableMember.model)) {
+          throw new Error(
+            `deers-agent-team: saved model route for member "${memberName}" does not match its ${legacyRoute ? 'subagent descriptor' : 'session model selection'}`,
+          )
+        }
       }
     }
 
@@ -522,12 +539,6 @@ export function installMemberSelectionRuntime(
       legacyRef: typeof selectionRef,
     ) => () => void
     const disposeSelection = installSelectionCompat(childCtx, selectionRef)
-    const modernModel = (child as unknown as {
-      model?: {
-        current?: () => Readonly<ModelSelection> | undefined
-        select(selection: Readonly<ModelSelection>): void
-      }
-    }).model
     if (modernModel !== undefined) {
       // 0.3 records the route through Agent.model instead of prompt-assembly
       // listeners. Apply the resolved member route (including a cold resume

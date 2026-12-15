@@ -350,6 +350,29 @@ for (const fallbackActive of [false, true]) {
   })
 }
 
+await test('0.3 cold wake validates team route against Agent.model, not removed descriptor fields', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'deers-agent-team-compat-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  await createTeamDir(join(workspace, '.deers-agent-team'), {
+    id: 'team', name: 'Team', captainSessionId: 'captain', createdAt: 1, taskSeq: 0, tasks: [],
+    members: [{ id: 'member-id', name: 'worker', status: 'idle', joinedAt: 1,
+      provider: 'primary', model: 'model', reasoningEffort: 'high' }],
+  })
+  const ctx = scope({ subagents: modernRuntime() })
+  t.after(() => ctx.dispose())
+  installMemberSelectionRuntime(ctx, '.deers-agent-team')
+  const agent = child({ workspace })
+  // Harness 0.3 descriptors no longer carry agentProvider/agentModel. The
+  // resolved route lives in the session's model/selection projection, which
+  // Agent.model.current() exposes. A cold sendMessage restore runs this setup.
+  agent.session.ownEvents = () => [{ type: 'subagent/descriptor', data: {
+    version: 3, mode: 'continuable', provider: 'spawn', label: 'deers-agent-team:team:worker',
+  } }]
+  agent.model.selected = { provider: 'primary', model: 'model', reasoningEffort: 'high' }
+  ctx.emit('agent/session-start', { agent, source: 'resume' })
+  assert.deepEqual(await selection(agent), { provider: 'primary', model: 'model', reasoningEffort: 'high' })
+})
+
 await test('spawn explicitly passes reasoning effort, preserving persona and tool filters', async () => {
   let received
   const ctx = { subagents: {
