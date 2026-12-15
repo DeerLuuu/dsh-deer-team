@@ -60,28 +60,28 @@ The conversation card and activity panel use Harness's official locale service. 
 
 ## Install and choose versions
 
-**Recommended pair: DeepSeek Harness `0.3.0-rc.2` + AgentTeams `0.7.3`. The host remains an RC.**
+**Recommended pair: DeepSeek Harness `0.3.0-rc.2` + AgentTeams `0.7.6`. The host remains an RC.**
 
 | Use case | DeepSeek Harness | AgentTeams plugin |
 | --- | --- | --- |
-| **Recommended** | **`0.3.0-rc.2`** | **`0.7.3`** |
-| Previous recommended RC | `0.2.2-rc.4` | `0.7.3` |
-| Preview RC (supported) | `0.2.1-rc.2` | `0.7.3` |
-| Preview Alpha (supported) | `0.2.1-alpha.2` | `0.7.3` |
-| Preview Alpha (supported) | `0.2.1-alpha.1` | `0.7.3` |
-| Previous recommended RC | `0.2.0-rc.2` | `0.7.3` |
-| Legacy RC | `0.1.7-rc.2` | `0.7.3` |
-| Legacy RC | `0.1.5-rc.1`, `0.1.5-rc.2`, `0.1.5-rc.3` | `0.7.3` |
-| Retaining an older RC | `0.1.2-rc.1` | `0.7.3` |
-| Developer Alpha testing | `0.1.2-alpha.5` | `0.7.3` |
-| Retaining an older Alpha | `0.1.2-alpha.2` | `0.7.3` |
+| **Recommended** | **`0.3.0-rc.2`** | **`0.7.6`** |
+| Previous recommended RC | `0.2.2-rc.4` | `0.7.6` |
+| Preview RC (supported) | `0.2.1-rc.2` | `0.7.6` |
+| Preview Alpha (supported) | `0.2.1-alpha.2` | `0.7.6` |
+| Preview Alpha (supported) | `0.2.1-alpha.1` | `0.7.6` |
+| Previous recommended RC | `0.2.0-rc.2` | `0.7.6` |
+| Legacy RC | `0.1.7-rc.2` | `0.7.6` |
+| Legacy RC | `0.1.5-rc.1`, `0.1.5-rc.2`, `0.1.5-rc.3` | `0.7.6` |
+| Retaining an older RC | `0.1.2-rc.1` | `0.7.6` |
+| Developer Alpha testing | `0.1.2-alpha.5` | `0.7.6` |
+| Retaining an older Alpha | `0.1.2-alpha.2` | `0.7.6` |
 
 ### Desktop app
 
 In the app sidebar, open **Plugins → Add plugin** and enter the npm package spec:
 
 ```text
-deers-dsh-agent-team@0.7.3
+deers-dsh-agent-team@0.7.6
 ```
 
 Install it, then choose **Enable now**. If the host asks for a restart, restart the desktop app. Use the package spec above for the published build; an npm or GitHub webpage URL is not the same install source. For Git installation, use a commit containing the verified build outputs described below.
@@ -102,7 +102,7 @@ Skip this if you already run this version. Alpha is opt-in: select an exact Alph
 Install or upgrade from npm (pinned to this `latest` release):
 
 ```sh
-dsh plugin --profile web add --save-exact deers-dsh-agent-team@0.7.3
+dsh plugin --profile web add --save-exact deers-dsh-agent-team@0.7.6
 ```
 
 For a CLI-managed installation, replace `web` with your active CLI profile. **Stop and restart that profile's Harness process, then refresh the browser.** Installing the plugin does not upgrade Harness; the host and plugin have independent `latest` channels.

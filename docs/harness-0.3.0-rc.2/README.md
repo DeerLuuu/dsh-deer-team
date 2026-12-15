@@ -1,6 +1,6 @@
 # DeepSeek Harness 0.3.0-rc.2 migration record
 
-This record covers the **AgentTeams 0.7.3** adaptation to the released
+This record covers the **AgentTeams 0.7.6** adaptation to the released
 `@deepseek-ai/dsh@0.3.0-rc.2` line. The previous recommended target was
 `0.2.2-rc.4`.
 
@@ -77,6 +77,16 @@ calls `admit({ headers, socket, method, url })`; the 0.2
 throwing gates fail closed with 503, and 401/403 responses keep the
 `cache-control: no-store` guard.
 
+There is a second Cordis 4 trap: `HostConnectionService.admit` reads its
+`connection.authentication` sub-service through the caller's access context.
+Calling it through a plain `ctx.get('connection')` value made every
+authenticated request throw `cannot get property "connection.authentication"
+without inject` and return 503. The gate is now resolved through an
+inject-scoped child (`ctx.inject(['connection', 'connection.authentication'],
+...)`); the initial plain lookup remains only as the 0.2 fallback. After this
+fix the live state route returns 200 in the authorized browser and 401
+without authentication.
+
 ### Stopping team members without closing the captain tree
 
 `0.3` makes `drainDescendants(parents)` add the captain's root to a permanent
@@ -108,7 +118,7 @@ node scripts/doctor.mjs
 
 Observed on 0.3.0-rc.2:
 
-- `plugin_manager install_bundle` of the 0.7.3 package: bundle enabled,
+- `plugin_manager install_bundle` of the 0.7.6 package: bundle enabled,
   application `applied`.
 - `include:deers-agent-team` is `active`.
 - The host tool registry exposes all 29 `deers_team_*` tools and

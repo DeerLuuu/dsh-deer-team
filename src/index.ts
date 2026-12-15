@@ -290,12 +290,33 @@ export function apply(ctx: Context, config: Config): void {
   // routes lazily: try now, then on each service binding event. In a webless
   // profile the plugin stays tool-only and never blocks boot.
   let webRegistered = false
+  let connectionGate: BrowserRequestGate | undefined
   const registerWebSurface = (): void => {
     if (webRegistered) return
     const rawWebServer = (ctx.get(WEB_SERVER_KEYS[0]) ?? ctx.get(WEB_SERVER_KEYS[1])) as WebRouteHost | undefined
     const workspaceRegistry = (ctx.get(WORKSPACE_KEYS[0]) ?? ctx.get(WORKSPACE_KEYS[1])) as WorkspaceRegistry | undefined
     if (rawWebServer === undefined || workspaceRegistry === undefined) return
-    const webServer = authenticatedWebRoutes(rawWebServer, () => ctx.get('connection') as BrowserRequestGate | undefined)
+    // 0.3's HostConnectionService.admit reads its `connection.authentication`
+    // sub-service through the caller's Cordis access context. A plain
+    // ctx.get('connection') proxy client did not inject that sub-service, so
+    // admit threw "cannot get property connection.authentication without
+    // inject" and our fail-closed gate answered 503 to every browser request.
+    // Resolve the gate from an inject-scoped child instead; the initial lookup
+    // keeps the 0.2 path working where that sub-service does not exist.
+    connectionGate = ctx.get('connection') as BrowserRequestGate | undefined
+    const injectOptional = ctx.inject as unknown as (
+      deps: readonly string[],
+      callback: (child: Context) => void,
+    ) => unknown
+    injectOptional(['connection', 'connection.authentication'], (connectionCtx) => {
+      const gate = (connectionCtx as unknown as { connection?: BrowserRequestGate }).connection
+      if (gate === undefined) return
+      connectionGate = gate
+      connectionCtx.effect(() => () => {
+        if (connectionGate === gate) connectionGate = undefined
+      })
+    })
+    const webServer = authenticatedWebRoutes(rawWebServer, () => connectionGate)
     webRegistered = true
 
     // Activity panel data route: the browser floater polls this for team
