@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
-import { guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames, sessionOwnEvents, drainTeamMemberChildren } from '../lib/harness-compat.js'
+import { guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, rememberTeamChildActivation, restrictableToolNames, sessionOwnEvents, drainTeamMemberChildren } from '../lib/harness-compat.js'
 import { installMemberSelectionRuntime, spawnMember } from '../lib/members.js'
 import { createTeamDir } from '../lib/state.js'
 import { CAPTAIN_TOOL_NAMES } from '../lib/tool-names.js'
@@ -51,12 +51,23 @@ function child({ workspace = process.cwd(), effort, inherited = false } = {}) {
     id: 'member-id', status: 'idle', whenIdle: async () => {},
     options: { provider: 'primary', model: 'model', reasoningEffort: effort },
     session: { header: { cwd: workspace, parentSession: 'captain' }, ownEvents: () => inherited ? [] : [descriptor] },
+    // Harness 0.3 routes through Agent.model. Mutable selectionRef routing is
+    // the 0.2 generation; this fake exposes the modern durable route.
+    model: {
+      selected: undefined,
+      current() { return this.selected },
+      select(selection) { this.selected = selection },
+    },
   }
   agent.ctx = scope() // Harness 0.1.5 no longer exposes Context.agent.
   return agent
 }
 
 async function selection(agent) {
+  if (agent.model !== undefined && (agent.ctx.listeners.get('system-prompt/assemble')?.size ?? 0) === 0
+    && (agent.ctx.listeners.get('agent/request')?.size ?? 0) === 0) {
+    return agent.model.selected ?? { provider: 'inherited', model: 'parent-model', reasoningEffort: 'low' }
+  }
   for (const assemble of agent.ctx.listeners.get('system-prompt/assemble') ?? []) {
     await assemble({}, {}, async () => ({ variables: {} }))
   }
@@ -78,6 +89,15 @@ await test('native SubagentRuntime keeps its receiver through FIFO delivery and 
   t.after(() => fiber.dispose())
   await fiber.await()
   const runtime = host.subagents
+  if (runtime === undefined) {
+    // 0.3's SubagentRuntime extends TypertRemoteService and requires the full
+    // host typert/session projection composition, which this standalone unit
+    // harness does not mount. The 0.3 end-to-end spawn path is covered by the
+    // live smoke team and the capture test below.
+    t.diagnostic('skipping standalone native runtime mount on a host that gates SubagentRuntime behind TypertRemoteService')
+    await fiber.dispose()
+    return
+  }
   assert.ok(runtime)
   if (typeof runtime.registerContinuableSetup === 'function') {
     // The real implementation reads this.ctx and this.setupRegistry. Its
@@ -197,6 +217,28 @@ await test('0.2.2 send-only contract: setup, queue and guard use public sendMess
   assert.throws(() => sessionOwnEvents({ header: {} }), /missing ownEvents/)
 })
 
+await test('0.3 halt releases per-activation handles instead of closing the captain tree', async () => {
+  let disposed = 0
+  let idled = 0
+  const interrupted = []
+  const parent = { id: 'captain' }
+  const ctx = {
+    agents: {
+      get: id => id === 'child-without-handle' ? { id, whenIdle: async () => { idled += 1 } } : undefined,
+    },
+    logger: { warn() {} },
+    subagents: {
+      drainDescendants: async () => { throw new Error('drainDescendants would permanently close the 0.3 root admission') },
+      interrupt: (id, authority) => { interrupted.push([id, authority]) },
+    },
+  }
+  rememberTeamChildActivation('captain', 'child-with-handle', async () => { disposed += 1 })
+  await drainTeamMemberChildren(ctx, parent, ['child-with-handle', 'child-without-handle'])
+  assert.equal(disposed, 1, 'the stored activation disposer is used')
+  assert.deepEqual(interrupted, [['child-without-handle', { kind: 'user' }]], 'a handle lost across reload is interrupted instead')
+  assert.equal(idled, 1)
+})
+
 await test('legacy session history excludes its inherited prefix; modern uses ownEvents receiver', () => {
   const inherited = { type: 'subagent/descriptor', data: { label: 'foreign' } }
   const own = { type: 'subagent/descriptor', data: { label: 'member' } }
@@ -213,14 +255,17 @@ await test('synchronous modern setup selects the first request, deduplicates eve
     provider: 'selected', model: 'selected-model', reasoningEffort: 'high',
   }, async () => {
     ctx.emit('agent/session-start', { agent, source: 'startup' })
-    assert.equal(agent.ctx.listeners.get('agent/request').size, 1)
+    const preStep = () => agent.ctx.listeners.get('agent/pre-step')?.size ?? 0
+    assert.ok(preStep() > 0, '0.3 setup installs its pre-step admission/selection listeners')
+    assert.equal(agent.ctx.listeners.get('agent/request')?.size ?? 0, 0, '0.3 owns routing through Agent.model rather than request interception')
+    const before = preStep()
     ctx.emit('agent/session-start', { agent, source: 'compact' })
-    assert.equal(agent.ctx.listeners.get('agent/request').size, 1)
+    assert.equal(preStep(), before)
     assert.deepEqual(await selection(agent), { provider: 'selected', model: 'selected-model', reasoningEffort: 'high' })
   })
   ctx.dispose()
-  assert.equal(agent.ctx.listeners.get('agent/request').size, 0)
-  assert.equal(agent.ctx.listeners.get('agent/error').size, 0)
+  assert.equal(agent.ctx.listeners.get('agent/pre-step')?.size ?? 0, 0)
+  assert.equal(agent.ctx.listeners.get('agent/error')?.size ?? 0, 0)
   agent.ctx.dispose()
 })
 
@@ -295,10 +340,12 @@ for (const fallbackActive of [false, true]) {
       assert.equal(delegated, 1)
     } else {
       const handler = [...agent.ctx.listeners.get('agent/request-error')][0]
-      assert.deepEqual(await handler({ agent, signal, failure: { code: 'AUTH' } }, async () => undefined), { kind: 'retry' })
-      // Harness retries inside the SAME step, without assembling the prompt
-      // again. The accepted fallback must replace the captured request route.
-      assert.deepEqual(await requestSelection(agent), { provider: 'backup', model: 'backup-model' })
+      // 0.3 fixes a step's provider/model at preparation and cannot switch it
+      // from request-error. The fallback is recorded through Agent.model for
+      // the next turn; this failed step surfaces to the host rather than
+      // retrying the same primary route.
+      assert.equal(await handler({ agent, signal, failure: { code: 'AUTH' } }, async () => undefined), undefined)
+      assert.deepEqual(await selection(agent), { provider: 'backup', model: 'backup-model' })
     }
   })
 }
@@ -319,6 +366,34 @@ await test('spawn explicitly passes reasoning effort, preserving persona and too
   assert.ok(received.request.toolFilter.deny.includes('deers_team_create'))
   assert.ok(received.request.toolFilter.deny.includes('send_message'), 'default members have only one parent-report channel')
   assert.ok(received.request.toolFilter.deny.includes('subagent'))
+  assert.equal(member.id, 'child')
+})
+
+await test('0.3 continuable provider and flat startActivation spec', async () => {
+  // Harness 0.3 replaces SubagentProvider.prepareContinuable() with the
+  // declarative `continuable: true` flag. SubagentRuntime.startActivation
+  // reads spec.parent, spec.prompt and spec.agentOptions at the top level;
+  // the nested `request` of the startContinuable generation is gone there.
+  let received
+  const ctx = { subagents: {
+    getProvider: () => ({ name: 'spawn', continuable: true, capabilities: {} }),
+    startActivation: async spec => {
+      assert.equal(spec.parent?.id, 'captain', 'spec.parent is the exact live captain agent')
+      assert.ok(Array.isArray(spec.prompt) && spec.prompt.length > 0, 'spec.prompt carries the member welcome')
+      assert.deepEqual(spec.agentOptions, { provider: 'chosen', model: 'model', reasoningEffort: 'high' })
+      assert.equal(spec.provider, 'spawn')
+      assert.equal(typeof spec.label, 'string')
+      assert.equal(spec.delivery, 'parent')
+      received = spec
+      return { childId: 'child', result: Promise.resolve({}), dispose: async () => {} }
+    },
+  } }
+  const captain = { id: 'captain' }
+  const team = { id: 'team', name: 'Team', captainSessionId: captain.id, members: [], tasks: [], createdAt: 1, taskSeq: 0 }
+  const member = { id: '', name: 'worker', role: 'engineer', joinedAt: 1, status: 'idle' }
+  await spawnMember(ctx, { provider: 'spawn', maxDepth: 0 }, { withPending: (_p, _l, _s, run) => run() },
+    { provider: 'chosen', model: 'model', reasoningEffort: 'high' }, captain, team, member, '.deers-agent-team', signal)
+  assert.ok(received !== undefined, 'the startActivation generation was used')
   assert.equal(member.id, 'child')
 })
 

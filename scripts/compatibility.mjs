@@ -2,8 +2,59 @@ import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 export const policy = JSON.parse(readFileSync(new URL('../compatibility.json', import.meta.url), 'utf8'))
-// JSON is valid YAML and keeps this shipped diagnostic dependency-free.
-export const workspacePolicy = JSON.parse(readFileSync(new URL('../pnpm-workspace.yaml', import.meta.url), 'utf8'))
+// pnpm 12 writes the workspace policy in block style, while older source
+// snapshots may still hold a JSON document (also valid YAML). Parse both forms
+// without taking a runtime dependency from the shipped diagnostics script.
+export function parseWorkspacePolicy(text) {
+  if (text.trimStart().startsWith('{')) return JSON.parse(text)
+  const root = {}
+  let current = null
+  let currentKey = null
+  const scalar = (raw) => {
+    const value = raw.trim()
+    if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'")
+    if (value.startsWith('"') && value.endsWith('"')) {
+      try { return JSON.parse(value) } catch { return value.slice(1, -1) }
+    }
+    if (value === 'true') return true
+    if (value === 'false') return false
+    if (/^-?\d+$/.test(value)) return Number(value)
+    return value
+  }
+  const keyOf = (raw) => scalar(raw)
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trimEnd()
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue
+    if (!/^\s/.test(line)) {
+      const match = /^([^:]+):\s*(.*)$/.exec(line)
+      if (match === null) continue
+      currentKey = keyOf(match[1])
+      if (match[2].trim() === '') {
+        current = {}
+        root[currentKey] = current
+      } else {
+        current = null
+        root[currentKey] = scalar(match[2])
+      }
+      continue
+    }
+    if (current === null) continue
+    const item = /^\s+-\s+(.*)$/.exec(line)
+    if (item !== null) {
+      if (!Array.isArray(current)) {
+        current = []
+        root[currentKey] = current
+      }
+      current.push(scalar(item[1]))
+      continue
+    }
+    const match = /^\s+(.+?):\s*(.*)$/.exec(line)
+    if (match !== null && !Array.isArray(current)) current[keyOf(match[1])] = scalar(match[2])
+  }
+  return root
+}
+
+export const workspacePolicy = parseWorkspacePolicy(readFileSync(new URL('../pnpm-workspace.yaml', import.meta.url), 'utf8'))
 
 // Contract consumed by the published server entry and client module table.
 // Keeping this independent from package.json catches accidentally deleted peers.

@@ -8,56 +8,56 @@ import test from 'node:test'
 import { inspectInstallation } from './doctor.mjs'
 import { policy, workspacePolicy, requiredHostPeers, validatePolicy, validatePackageCompatibility, declaredHostVersions } from './compatibility.mjs'
 
-const sourcePolicy = { ...policy, sourceCandidates: [{ version: '0.2.0', repository: 'https://github.com/deepseek-ai/deepseek-harness', commit: '21638c56315ae6a2b552d6091945d3144c9af32e', evidence: 'docs/harness-0.2.0-pre-adaptation/README.md' }] }
+const sourcePolicy = { ...policy, sourceCandidates: [{ version: '0.3.0', repository: 'https://github.com/deepseek-ai/deepseek-harness', commit: '21638c56315ae6a2b552d6091945d3144c9af32e', evidence: 'docs/harness-0.2.0-pre-adaptation/README.md' }] }
 
 test('host line covers same-line versions; off-line targets need exact arms', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.ok(policy.hostRange === '^0.2.0')
+  assert.ok(policy.hostRange === '^0.3.0')
   // A same-line source candidate is covered by the host-range arm: no extra arm
   // is required and its version stays out of the published download matrix.
-  assert.ok(declaredHostVersions(sourcePolicy).includes('0.2.0'))
+  assert.ok(declaredHostVersions(sourcePolicy).includes('0.3.0'))
   assert.doesNotThrow(() => validatePackageCompatibility(pkg, sourcePolicy))
   assert.ok(!validatePackageCompatibility(pkg, sourcePolicy).includes('0.2.0'))
   const matrix = spawnSync(process.execPath, [fileURLToPath(new URL('./compatibility.mjs', import.meta.url)), '--github-output'], { encoding: 'utf8' })
   assert.equal(matrix.status, 0, matrix.stderr)
   assert.ok(!JSON.parse(matrix.stdout.trim().slice('hosts='.length)).includes('0.2.0'))
   // An off-line candidate must be enumerated in every dsh peer.
-  const offLinePolicy = { ...policy, sourceCandidates: [{ version: '0.3.0-rc.1', repository: 'https://github.com/deepseek-ai/deepseek-harness', commit: '21638c56315ae6a2b552d6091945d3144c9af32e', evidence: 'docs/harness-0.3.0-pre-adaptation/README.md' }] }
+  const offLinePolicy = { ...policy, sourceCandidates: [{ version: '0.4.0-rc.1', repository: 'https://github.com/deepseek-ai/deepseek-harness', commit: '21638c56315ae6a2b552d6091945d3144c9af32e', evidence: 'docs/harness-0.3.0-pre-adaptation/README.md' }] }
   assert.throws(() => validatePackageCompatibility(pkg, offLinePolicy), /off-line declared target/i)
-  for (const name of Object.keys(pkg.peerDependencies)) if (name.startsWith('@deepseek-ai/dsh-')) pkg.peerDependencies[name] += ' || 0.3.0-rc.1'
+  for (const name of Object.keys(pkg.peerDependencies)) if (name.startsWith('@deepseek-ai/dsh-')) pkg.peerDependencies[name] += ' || 0.4.0-rc.1'
   assert.doesNotThrow(() => validatePackageCompatibility(pkg, offLinePolicy))
   // Floating arms are rejected: the range may only contain the line range and
   // exact declared versions, so it can never absorb a future major line.
   pkg.peerDependencies['@deepseek-ai/dsh-agent'] += ' || >=0.2.0'
   assert.throws(() => validatePackageCompatibility(pkg, offLinePolicy), /exact declared host/)
   assert.throws(() => validatePolicy({ ...policy, hostRange: undefined }), /hostRange/)
-  assert.throws(() => validatePolicy({ ...policy, hostRange: '^0.2' }), /hostRange/)
+  assert.throws(() => validatePolicy({ ...policy, hostRange: '^0.3' }), /hostRange/)
 })
 
 test('doctor admits host-line versions without an exact matrix entry', t => {
   const root = mkdtempSync(join(tmpdir(), 'deers-agent-team-doctor-line-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.9-rc.1' }))
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.9-rc.1' }))
   const result = inspectInstallation(root)
   assert.equal(result.ok, true)
   assert.equal(result.validation.kind, 'host-line')
   assert.match(result.limits.join(), /line policy/)
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0' }))
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.0' }))
   const offLine = inspectInstallation(root)
   assert.equal(offLine.ok, false)
-  assert.match(offLine.problems.join(), /Unsupported host 0\.3\.0/)
+  assert.match(offLine.problems.join(), /Unsupported host 0\.4\.0/)
 })
 
 test('doctor distinguishes source-preview acceptance from released host validation', t => {
   const root = mkdtempSync(join(tmpdir(), 'deers-agent-team-doctor-source-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0' }))
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0' }))
   const result = inspectInstallation(root, undefined, sourcePolicy)
   assert.equal(result.ok, true)
   assert.equal(result.validation.kind, 'source-preview')
   assert.equal(result.validation.sourceCommitVerified, false)
   assert.equal(result.validation.commit, sourcePolicy.sourceCandidates[0].commit)
-  assert.ok(!result.supportedHosts.includes('0.2.0'))
+  assert.ok(!result.supportedHosts.includes('0.3.0'))
   assert.match(result.limits.join(), /does not verify that the installed release matches/)
 })
 
@@ -199,7 +199,7 @@ test('doctor detects peer-only drift and a mismatched installed plugin', t => {
 })
 
 test('released target enters the download matrix and replaces the old source prediction', () => {
-  assert.equal(policy.recommendedHost, '0.2.2-rc.4')
-  assert.ok(validatePolicy(policy).includes('0.2.2-rc.4'))
+  assert.equal(policy.recommendedHost, '0.3.0-rc.2')
+  assert.ok(validatePolicy(policy).includes('0.3.0-rc.2'))
   assert.ok(!declaredHostVersions().includes('0.2.0'))
 })

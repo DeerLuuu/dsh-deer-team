@@ -30,7 +30,11 @@ export interface MemberStartSpec {
 }
 type StartedChild = {
     childId: SessionId;
+    /** Harness 0.3 per-activation handle; older hosts lack a targeted handle. */
+    dispose?: () => Promise<void>;
 };
+/** Retain the 0.3 activation disposer for a successfully started team member. */
+export declare function rememberTeamChildActivation(parentId: string, childId: SessionId, dispose: () => Promise<void>): void;
 /** Start one durable continuable member child on any supported host generation. */
 export declare function startContinuableChild(ctx: Context, spec: MemberStartSpec): Promise<StartedChild>;
 /**

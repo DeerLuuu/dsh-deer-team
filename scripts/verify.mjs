@@ -1486,6 +1486,13 @@ function fakeChildContext({ label, parentSessionId, cwd, agentProvider, agentMod
           header: { parentSession: parentSessionId, cwd, seedLength: 0 },
           events: [descriptorEvent(label, agentProvider, agentModel)],
         },
+        // 0.3 routes through Agent.model. The setup hook selects the durable
+        // member route before the first step; routedConfig below observes it.
+        model: {
+          selected: undefined,
+          current() { return this.selected },
+          select(selection) { this.selected = selection },
+        },
       },
       on(name, listener) {
         listeners.set(name, listener)
@@ -1498,6 +1505,16 @@ function fakeChildContext({ label, parentSessionId, cwd, agentProvider, agentMod
 async function routedConfig(child) {
   const assemble = child.listeners.get('system-prompt/assemble')
   const request = child.listeners.get('agent/request')
+  if (assemble === undefined) {
+    // Harness 0.3 owns initial routing through Agent.model; the setup hook
+    // records the resolved route with select(). The request/assemble listeners
+    // of the 0.2 mutable-reference generation no longer exist.
+    return child.context.agent.model.selected ?? {
+      provider: 'unselected-provider',
+      model: 'unselected-model',
+      reasoningEffort: 'low',
+    }
+  }
   await assemble({}, {}, async () => ({ variables: {} }))
   return request({}, async () => ({
     provider: 'unselected-provider',

@@ -67,7 +67,27 @@ export interface MemberStartSpec {
   readonly signal: AbortSignal
 }
 
-type StartedChild = { childId: SessionId }
+type StartedChild = {
+  childId: SessionId
+  /** Harness 0.3 per-activation handle; older hosts lack a targeted handle. */
+  dispose?: () => Promise<void>
+}
+
+// 0.3 keeps per-activation handles but no targeted child-drain API. Keep the
+// handle returned at spawn so a halt/delete can stop only this team's members
+// without calling drainDescendants, which permanently closes the captain's
+// whole subagent tree to new admissions.
+const childActivationDisposers = new Map<string, () => Promise<void>>()
+const childActivationKey = (parentId: string, childId: string): string => `${parentId}\u0000${childId}`
+
+/** Retain the 0.3 activation disposer for a successfully started team member. */
+export function rememberTeamChildActivation(
+  parentId: string,
+  childId: SessionId,
+  dispose: () => Promise<void>,
+): void {
+  childActivationDisposers.set(childActivationKey(parentId, childId), dispose)
+}
 
 /**
  * Host generations of the continuable-start surface:
@@ -87,7 +107,11 @@ export async function startContinuableChild(ctx: Context, spec: MemberStartSpec)
   if (typeof runtime.startActivation === 'function') {
     // 0.2.1-alpha.2 replaced startContinuable with startActivation(delivery).
     // 'parent' preserves the historical notification flow into the captain.
-    const activation = await runtime.startActivation({ ...spec, delivery: 'parent' })
+    // Harness 0.2.2 reads the delegation fields flat on the activation spec
+    // (`spec.parent`, `spec.prompt`, `spec.agentOptions`), so publish the
+    // request fields at the top level. The nested `request` stays for host
+    // generations that still read it; flat hosts ignore it.
+    const activation = await runtime.startActivation({ ...spec, ...spec.request, delivery: 'parent' })
     // The activation handle carries a result promise the plugin never awaits:
     // member outcomes arrive through mailbox and agent events, so neutralize
     // a rejection instead of leaving it unhandled in the host process.
@@ -112,15 +136,48 @@ export async function drainTeamMemberChildren(
     drainContinuableChildren?: (parent: Agent, childIds: readonly SessionId[]) => Promise<void>
     drainChildren?: (parent: Agent, childIds: readonly SessionId[]) => Promise<void>
     drainDescendants?: (parents: readonly Agent[]) => Promise<void>
+    interrupt?: (targetSessionId: SessionId, authority: { readonly kind: 'user' }) => void
   }
   if (typeof runtime.drainChildren === 'function') return runtime.drainChildren(parent, childIds)
   if (typeof runtime.drainContinuableChildren === 'function') return runtime.drainContinuableChildren(parent, childIds)
   // Harness 0.2.2 removed the targeted drain. drainDescendants(parents) closes
-  // admission and stops every descendant of the selected root; the captain's
-  // descendants are exactly the team members (plus their own nested work), so
-  // this preserves the halt/stop guarantee. Mid-team removals never use this
-  // path: they revoke one attempt through reassign instead.
-  if (typeof runtime.drainDescendants === 'function') return runtime.drainDescendants([parent])
+  // admission and stops every descendant of the selected root. In 0.2 that
+  // admission fence lifted with the drained activations; 0.3 adds the root to
+  // closingRoots permanently, so using it on halt/delete would poison the
+  // captain session for every later team. Prefer per-activation disposal, and
+  // interrupt any resident child whose handle was lost across a plugin reload.
+  if (typeof runtime.drainDescendants === 'function') {
+    if (typeof runtime.interrupt === 'function') {
+      const agents = (ctx as unknown as {
+        agents?: { get(id: SessionId): Agent | undefined }
+      }).agents
+      for (const childId of childIds) {
+        const key = childActivationKey(parent.id, childId)
+        const dispose = childActivationDisposers.get(key)
+        let released = false
+        if (dispose !== undefined) {
+          childActivationDisposers.delete(key)
+          try {
+            await dispose()
+            released = true
+          } catch (error: unknown) {
+            ctx.logger?.warn(`deers-agent-team: could not dispose member activation ${childId}: ${String(error)}`)
+          }
+        }
+        if (!released) {
+          try {
+            runtime.interrupt(childId, { kind: 'user' })
+          } catch (error: unknown) {
+            ctx.logger?.warn(`deers-agent-team: could not interrupt member ${childId}: ${String(error)}`)
+          }
+          const agent = agents?.get(childId)
+          if (agent !== undefined && agent.id === childId) await agent.whenIdle?.()
+        }
+      }
+      return
+    }
+    return runtime.drainDescendants([parent])
+  }
   return unsupported('missing targeted child drain (drainChildren/drainContinuableChildren/drainDescendants)')
 }
 

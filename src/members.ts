@@ -19,7 +19,7 @@ import { foldSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
 import { createUserMessage, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { join } from 'node:path'
-import { guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames, startContinuableChild, startMemberWithLenientFilter, steerMemberPrompt, sessionOwnEvents } from './harness-compat.ts'
+import { guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, rememberTeamChildActivation, restrictableToolNames, startContinuableChild, startMemberWithLenientFilter, steerMemberPrompt, sessionOwnEvents } from './harness-compat.ts'
 import { markMailboxDelivered, appendMailbox, CAPTAIN_KEY, createMessage, readRetiredMemberIds, readTeamSync, readTeam, releaseMailboxDelivery, withTeamLock, writeTeam } from './state.ts'
 import { mailboxPrompt } from './mailbox.ts'
 import { batchCaptainReport } from './notify-batch.ts'
@@ -513,7 +513,34 @@ export function installMemberSelectionRuntime(
     // Legacy teams still need failure reporting even without a saved route.
     if (selection === undefined) return () => { disposeFailure(); disposeAdmission() }
     const selectionRef = { current: modelSelection(selection), assembled: undefined as ModelSelection | undefined }
-    const disposeSelection = installModelSelection(childCtx, selectionRef)
+    // 0.2 takes (ctx, selectionRef) and couples the mutable route into prompt
+    // assembly. 0.3 takes only (ctx) and owns routing through Agent.model; the
+    // extra argument is ignored there, while the durable selection below is
+    // driven through the Agent's own API.
+    const installSelectionCompat = installModelSelection as unknown as (
+      agentCtx: Context,
+      legacyRef: typeof selectionRef,
+    ) => () => void
+    const disposeSelection = installSelectionCompat(childCtx, selectionRef)
+    const modernModel = (child as unknown as {
+      model?: {
+        current?: () => Readonly<ModelSelection> | undefined
+        select(selection: Readonly<ModelSelection>): void
+      }
+    }).model
+    if (modernModel !== undefined) {
+      // 0.3 records the route through Agent.model instead of prompt-assembly
+      // listeners. Apply the resolved member route (including a cold resume
+      // from team.json) before the first step; an identical live option
+      // selection is left untouched.
+      const initial = selectionRef.current
+      const current = modernModel.current?.()
+      const sameRoute = current !== undefined
+        && current.provider === initial.provider
+        && current.model === initial.model
+        && current.reasoningEffort === initial.reasoningEffort
+      if (!sameRoute) modernModel.select(initial)
+    }
     const fallback = selection.fallback
     let switched = false
     const disposeFallback = childCtx.on('agent/request-error', async (payload, next) => {
@@ -524,14 +551,28 @@ export function installMemberSelectionRuntime(
       if (fallback !== undefined && transition.retry) {
         switched = transition.switched
         selectionRef.current = transition.selection
-        // Request recovery repeats buildRequest inside the current step; it
-        // does not re-run prompt assembly. Override that captured route too,
-        // otherwise the authorized retry would hit the failed primary again.
-        selectionRef.assembled = transition.selection
+        if (modernModel !== undefined) {
+          // Harness 0.3 fixes the provider/model of a step before its first
+          // attempt and rejects changing it from an agent/request listener.
+          // Record the fallback for the next turn instead of retrying this
+          // step against the same failed primary route. (0.2's mutable
+          // selectionRef below could also affect the in-step retry.)
+          modernModel.select(transition.selection)
+        } else {
+          // Request recovery repeats buildRequest inside the current step; it
+          // does not re-run prompt assembly. Override that captured route too,
+          // otherwise the authorized retry would hit the failed primary again.
+          selectionRef.assembled = transition.selection as ModelSelection
+        }
         await updateFallbackState(stateRoot, teamId, memberName, fallback, ctx).catch((error: unknown) => {
           ctx.logger.warn(`deers-agent-team: failed to persist fallback route: ${String(error)}`)
         })
         ctx.logger.warn(`deers-agent-team: member ${child.id} switching to fallback ${fallback.provider}/${fallback.model} after ${payload.failure.code}`)
+        if (modernModel !== undefined) {
+          // The current turn still ends with the primary failure; the durable
+          // selection makes the member's next turn use the fallback.
+          return undefined
+        }
         return { kind: 'retry' as const }
       }
       return next()
@@ -683,12 +724,23 @@ export async function spawnMember(
   // mirror what startContinuable would reject, with an actionable error.
   const provider = ctx.subagents.getProvider(config.provider)
   if (provider === undefined) {
+    const listProviders = (ctx.subagents as unknown as { list?: () => readonly string[] }).list
+    const available = typeof listProviders === 'function' ? listProviders.call(ctx.subagents).join(', ') : ''
     throw new Error(
-      `deers-agent-team: no subagent provider "${config.provider}" is registered (available: ${ctx.subagents.list().join(', ') || 'none'}) — `
+      `deers-agent-team: no subagent provider "${config.provider}" is registered (available: ${available || 'none'}) — `
       + 'check that the subagent provider row (e.g. subagent-spawn) is mounted in the composition',
     )
   }
-  if (provider.prepareContinuable === undefined) {
+  // Harness 0.2.x exposed a `prepareContinuable()` function on local
+  // providers. Harness 0.3 replaces it with the declarative
+  // `continuable: true` flag; the subagent manager now creates the child
+  // itself. Accept either generation here so the capability check does not
+  // reject every member spawn on 0.3 hosts.
+  const providerShape = provider as unknown as {
+    continuable?: boolean
+    prepareContinuable?: unknown
+  }
+  if (providerShape.continuable !== true && typeof providerShape.prepareContinuable !== 'function') {
     throw new Error(`deers-agent-team: provider "${config.provider}" does not support continuable members`)
   }
   // Hosts through 0.2.1-alpha.x applied `persona`/`toolFilter` from the start
@@ -698,8 +750,15 @@ export async function spawnMember(
   // requirement made every member spawn fail. Send the fields only when the
   // provider declares them; otherwise installMemberSelectionRuntime dresses the
   // child on its own scoped context, which works on every host generation.
-  const personaViaRequest = provider.capabilities.persona === true
-  const toolFilterViaRequest = provider.capabilities.toolFilter === true
+  // Harness 0.2.x exposed the legacy capability names; 0.3 removed them from
+  // the public type. Keep reading them dynamically so old hosts still get the
+  // start-request channels while 0.3 relies on the scoped setup hooks.
+  const legacyCapabilities = provider.capabilities as unknown as {
+    persona?: boolean
+    toolFilter?: boolean
+  }
+  const personaViaRequest = legacyCapabilities.persona === true
+  const toolFilterViaRequest = legacyCapabilities.toolFilter === true
   const label = `${MEMBER_LABEL_PREFIX}${team.id}:${member.name}`
   const persona = memberPersona(team, member, stateDir, config.executionPrompt)
   const start = await selections.withPending(captain.id, label, llmSelection, () => (
@@ -745,6 +804,9 @@ export async function spawnMember(
     )
   ))
   member.id = start.childId
+  if (typeof start.dispose === 'function') {
+    rememberTeamChildActivation(captain.id, start.childId, start.dispose)
+  }
 }
 
 /**

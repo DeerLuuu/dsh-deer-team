@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 
 /** Public WebServer route surface used by the plugin. */
 export interface WebRouteHost {
@@ -10,7 +9,23 @@ export interface WebRouteHost {
   }): () => void
 }
 
-export type BrowserRequestGate = Pick<HostConnectionService, 'requestRejection'>
+/**
+ * Raw-route admission boundary.
+ *
+ * 0.2 exposes `requestRejection(req)`. 0.3 replaces it with
+ * `admit(request)`, which applies the same source policy and credential
+ * verification and returns a Peer or a rejection status. Keep both shapes
+ * structural so the route module compiles against either host generation.
+ */
+export type BrowserRequestGate = {
+  requestRejection?: (req: IncomingMessage) => 401 | 403 | 503 | undefined
+  admit?: (request: {
+    readonly headers: IncomingMessage['headers']
+    readonly socket?: { readonly destroyed: boolean }
+    readonly method?: string
+    readonly url?: string
+  }) => { readonly rejection?: 401 | 403 | 503 }
+}
 
 export class RequestBodyError extends Error {
   constructor(message: string, readonly status: 400 | 413) {
@@ -80,7 +95,25 @@ export function authenticatedWebRoutes(
           const gate = connection()
           // Missing/disposing Connection is an assembly failure, never an
           // invitation to expose workspace state or accept plan mutations.
-          const rejection = gate === undefined ? 503 : gate.requestRejection(req)
+          let rejection: 401 | 403 | 503 | undefined = gate === undefined ? 503 : undefined
+          if (gate !== undefined) {
+            if (typeof gate.requestRejection === 'function') {
+              rejection = gate.requestRejection(req)
+            } else if (typeof gate.admit === 'function') {
+              try {
+                rejection = gate.admit({
+                  headers: req.headers,
+                  socket: req.socket,
+                  method: req.method,
+                  url: req.url,
+                }).rejection
+              } catch {
+                rejection = 503
+              }
+            } else {
+              rejection = 503
+            }
+          }
           if (rejection !== undefined) {
             res.writeHead(rejection, {
               'content-type': 'application/json; charset=utf-8',

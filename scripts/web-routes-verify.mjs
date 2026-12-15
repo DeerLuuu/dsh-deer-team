@@ -10,10 +10,6 @@ import { authenticatedWebRoutes, readJsonRequest, RequestBodyError } from '../li
 const ctx = new Context()
 const routes = new Map()
 const server = createServer((req, res) => {
-  if (req.url.startsWith('/?token=')) {
-    ctx.connection.authorizeIndex(req, res)
-    return
-  }
   const route = routes.get(req.url)
   if (!route) { res.writeHead(404); res.end(); return }
   Promise.resolve(route.handler(req, res)).catch(() => {
@@ -69,6 +65,15 @@ const routePlugin = {
 try {
   await installConnection(ctx, {})
   gate = ctx.connection
+  // 0.3 moved browser token exchange into the authentication-token plugin;
+  // Connection itself still owns source policy and credential verification.
+  // Register a deterministic test provider so the real admit() gate can be
+  // exercised without a browser cookie or the launch-token plugin.
+  gate.authentication.register({
+    authenticate(request) {
+      return request.headers['x-test-auth'] === 'ok' ? gate.browserPeer : undefined
+    },
+  })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const base = `http://127.0.0.1:${server.address().port}`
@@ -82,13 +87,10 @@ try {
   }
   assert.equal(calls, 0, 'unauthenticated requests must not read or mutate team state')
 
-  const exchange = await fetch(gate.authenticatedUrl(base), { redirect: 'manual' })
-  assert.equal(exchange.status, 303)
-  const cookie = exchange.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
-  assert(cookie, 'real Connection must issue a browser cookie')
+  const auth = { 'x-test-auth': 'ok' }
   for (const path of paths) {
     const response = await fetch(base + path, {
-      method: path.endsWith('/plan') ? 'POST' : 'GET', headers: { cookie, origin: base },
+      method: path.endsWith('/plan') ? 'POST' : 'GET', headers: { ...auth, origin: base },
     })
     assert.equal(response.status, 200)
     assert.deepEqual(await response.json(), { ok: true })
@@ -98,15 +100,15 @@ try {
   assert.equal(unauthenticatedUpload.status, 401, 'authentication runs before parsing request bodies')
   await unauthenticatedUpload.arrayBuffer()
   const oversized = await fetch(base + paths[1], {
-    method: 'POST', headers: { cookie, origin: base }, body: 'x'.repeat(65),
+    method: 'POST', headers: { ...auth, origin: base }, body: 'x'.repeat(65),
   })
   assert.equal(oversized.status, 413, 'authorized oversized requests fail before mutating team state')
   await oversized.arrayBuffer()
   assert.equal(calls, 2)
   for (const headers of [
-    { cookie, origin: 'https://untrusted.invalid' },
-    { cookie, 'sec-fetch-site': 'cross-site' },
-    { cookie, host: 'untrusted.invalid' },
+    { ...auth, origin: 'https://untrusted.invalid' },
+    { ...auth, 'sec-fetch-site': 'cross-site' },
+    { ...auth, host: 'untrusted.invalid' },
   ]) {
     // node:http preserves an explicitly hostile Host; Fetch may replace it.
     const status = await new Promise((resolve, reject) => {
@@ -117,12 +119,12 @@ try {
       req.on('error', reject)
       req.end()
     })
-    assert.equal(status, 403, `reject ${Object.keys(headers).filter(key => key !== 'cookie').join(', ')}`)
+    assert.equal(status, 403, `reject ${Object.keys(headers).filter(key => key !== 'x-test-auth').join(', ')}`)
   }
   assert.equal(calls, 2, 'rejected origins must not enter the mutation handler')
 
   gate = undefined
-  const unavailable = await fetch(base + paths[0], { headers: { cookie } })
+  const unavailable = await fetch(base + paths[0], { headers: { ...auth } })
   assert.equal(unavailable.status, 503)
   await unavailable.arrayBuffer()
   assert.equal(calls, 2, 'missing Connection must fail closed')
@@ -134,7 +136,7 @@ try {
   await reloaded.inertia
   assert(paths.every(path => routes.has(path)), 'reload restores exactly one registration')
   await reloaded.dispose()
-  console.log('PASS Web routes: real host authentication, bounded bodies, trusted origins, fail-closed startup, disposal and reload')
+  console.log('PASS Web routes: real host admit gate, bounded bodies, trusted origins, fail-closed startup, disposal and reload')
 } finally {
   await ctx.fiber.dispose()
   server.closeAllConnections()
